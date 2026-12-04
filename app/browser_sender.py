@@ -18,6 +18,10 @@ SUCCESS_TEXT = re.compile(r'Вы\s+откликнулись|Отклик\s+от�
 FOREIGN_WARNING = re.compile(r'^Вы\s+откликаетесь\s+на\s+вакансию\s+в\s+другой\s+стране$')
 FOREIGN_CONTINUE = re.compile(r'^Вс[её]\s+равно\s+откликнуться$')
 RESPONSE_LINK = '[data-qa="vacancy-response-link-top"]'
+RESUME_TRIGGER = '[data-qa="bottom-sheet-content"] [role="button"]:has([data-qa="resume-title"])'
+ADD_LETTER_BUTTON = '[data-qa="add-cover-letter"]'
+LETTER_INPUT = '[data-qa="vacancy-response-popup-form-letter-input"]'
+SUBMIT_BUTTON = '[data-qa="vacancy-response-submit-popup"]'
 AUTO_CHECK = re.compile(r'проверка (?:вашего )?браузера|проверяем (?:ваш )?браузер|checking your browser|just a moment|провер(?:ка|яем) безопасность|проверка безопасности', re.I)
 MANUAL_CHECK = re.compile(
     r'\bcaptcha\b|подтвердите,? что вы (?:не робот|человек)|'
@@ -138,18 +142,25 @@ class BrowserSender:
                 break
         form_title.first.wait_for(state='visible',timeout=15000)
         self.guard(page)
-        # Select the exact resume by its site ID, not by an ambiguous title.
-        selected = page.get_by_role('button',name=re.compile(r'.+дизайнер.*',re.I))
-        self._only_visible(selected,'выбор резюме').click()
+        # Select the exact resume by its site ID (Magritte bottom-sheet uses id="resume_<hash>"; legacy used value="<hash>").
+        self.stage = 'открытие списка резюме'
+        trigger = page.locator(RESUME_TRIGGER)
+        if not trigger.count():
+            trigger = page.get_by_role('button',name=re.compile(r'.+дизайнер.*',re.I))
+        self._only_visible(trigger,'выбор резюме').click()
         self.stage = 'выбор резюме по ID'
-        radio = page.locator(f'input[type="radio"][value="{resume_id}"]')
-        radio.wait_for(state='attached',timeout=10000)
-        radio.locator('xpath=ancestor::label[1]').click()
+        radio = page.locator(f'input[type="radio"][id="resume_{resume_id}"], input[type="radio"][value="{resume_id}"]')
+        radio.first.wait_for(state='attached',timeout=10000)
+        radio.first.locator('xpath=ancestor::label[1]').click()
+        form_title.first.wait_for(state='visible',timeout=10000)
         self.stage = 'поле сопроводительного письма'
-        add_letter = page.get_by_role('button',name='Добавить сопроводительное',exact=True)
-        if add_letter.is_visible():
-            add_letter.click()
-        field = page.locator('[data-qa="vacancy-response-popup-form-letter-input"]')
+        field = page.locator(LETTER_INPUT)
+        add_letter = page.locator(ADD_LETTER_BUTTON).or_(
+            page.get_by_role('button',name='Добавить сопроводительное',exact=True)
+        )
+        field.or_(add_letter).first.wait_for(state='visible',timeout=10000)
+        if not field.is_visible() and add_letter.first.is_visible():
+            add_letter.first.click()
         field.wait_for(state='visible',timeout=10000)
         return field
 
@@ -198,7 +209,7 @@ class BrowserSender:
                     if field.input_value()!=package['letter_text']:
                         raise SubmissionBlocked('Текст письма не совпал с пакетом.')
                     self.guard(page)
-                    submit = self._only_visible(page.locator('[data-qa="vacancy-response-submit-popup"]'),'кнопку отправки формы')
+                    submit = self._only_visible(page.locator(SUBMIT_BUTTON),'кнопку отправки формы')
                     self.stage = 'проверка доступности кнопки отправки'
                     if not submit.is_enabled():
                         raise SubmissionBlocked('Кнопка отправки недоступна. Проверьте обязательные поля формы на сайте.')
@@ -282,13 +293,13 @@ class BrowserSender:
                     }
                 self.stage = 'форма отклика'
                 self._open_response(page,resume_id)
-                submit = self._only_visible(page.locator('[data-qa="vacancy-response-submit-popup"]'),'кнопку отправки формы')
+                submit = self._only_visible(page.locator(SUBMIT_BUTTON),'кнопку отправки формы')
                 if not submit.is_enabled():
                     raise SubmissionBlocked('Форма требует дополнительных действий. Отправка не выполнялась.')
                 return {'resume_id':resume_id,'vacancy_id':package['vacancy_id'],'form_ready':True,'submitted':False}
             except Exception as exc:
                 page.screenshot(path=str(self.profile.parent/'sender-check.png'))
-                choices = [{'id':r.get_attribute('id'),'value':r.get_attribute('value')}
+                choices = [{'id':r.get_attribute('id'),'name':r.get_attribute('name'),'value':r.get_attribute('value')}
                            for r in page.get_by_role('radio').all()]
                 visible_buttons = [{'text':b.inner_text(),'qa':b.get_attribute('data-qa'),'type':b.get_attribute('type')}
                     for b in page.get_by_role('button',name='Откликнуться',exact=True).all() if b.is_visible()]

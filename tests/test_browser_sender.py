@@ -5,7 +5,19 @@ import unittest
 from unittest.mock import call, Mock, MagicMock, patch
 from threading import get_ident
 
-from app.browser_sender import BrowserSender, SeriesBrowserSender, BrowserVerificationRequired, SubmissionBlocked, SUCCESS_TEXT, FOREIGN_WARNING, FOREIGN_CONTINUE, RESPONSE_LINK
+from app.browser_sender import (
+    ADD_LETTER_BUTTON,
+    BrowserSender,
+    BrowserVerificationRequired,
+    FOREIGN_CONTINUE,
+    FOREIGN_WARNING,
+    LETTER_INPUT,
+    RESPONSE_LINK,
+    RESUME_TRIGGER,
+    SUCCESS_TEXT,
+    SeriesBrowserSender,
+    SubmissionBlocked,
+)
 
 
 class BrowserSenderTests(unittest.TestCase):
@@ -181,6 +193,69 @@ class BrowserSenderTests(unittest.TestCase):
         response_link.click.assert_called_once()
         page.locator.assert_any_call(RESPONSE_LINK)
         self.assertEqual(field,page.locator.return_value)
+
+    def test_magritte_bottom_sheet_selects_resume_by_id_and_handles_optional_or_mandatory_letter(self):
+        resume_id = 'a' * 35
+        for letter_initially_visible in (False, True):
+            with self.subTest(letter_initially_visible=letter_initially_visible):
+                page = Mock()
+                title, warning, consent = Mock(), Mock(), Mock()
+                warning.is_visible.return_value = False
+                consent.is_visible.return_value = False
+                apply_link = Mock()
+                apply_link.is_visible.return_value = True
+                apply_link.is_enabled.return_value = True
+                apply_btn = Mock()
+                apply_btn.or_.return_value.all.return_value = [apply_link]
+
+                trigger = Mock()
+                trigger.is_visible.return_value = True
+                trigger_loc = Mock()
+                trigger_loc.count.return_value = 1
+                trigger_loc.all.return_value = [trigger]
+
+                radio_label = Mock()
+                radio_loc = Mock()
+                radio_loc.first.locator.return_value = radio_label
+
+                field = Mock()
+                field.is_visible.return_value = letter_initially_visible
+                add_btn = Mock()
+                add_btn.or_.return_value = add_btn
+                add_btn.first.is_visible.return_value = not letter_initially_visible
+
+                body = Mock()
+                body.inner_text.return_value = ''
+
+                def locator_for(selector):
+                    if selector == 'body':
+                        return body
+                    if selector == RESUME_TRIGGER:
+                        return trigger_loc
+                    if f'id="resume_{resume_id}"' in selector:
+                        return radio_loc
+                    if selector == LETTER_INPUT:
+                        return field
+                    if selector == ADD_LETTER_BUTTON:
+                        return add_btn
+                    return Mock()
+
+                page.locator.side_effect = locator_for
+                page.get_by_role.side_effect = lambda role, **kw: apply_btn if kw.get('name') == 'Откликнуться' else consent
+                page.get_by_text.side_effect = lambda pattern, **kw: warning if pattern is FOREIGN_WARNING else title
+
+                with patch.object(self.sender, 'guard'):
+                    returned = self.sender._open_response(page, resume_id)
+
+                self.assertIs(returned, field)
+                trigger.click.assert_called_once()
+                radio_loc.first.wait_for.assert_called_once_with(state='attached', timeout=10000)
+                radio_label.click.assert_called_once()
+                if letter_initially_visible:
+                    add_btn.first.click.assert_not_called()
+                else:
+                    add_btn.first.click.assert_called_once()
+                field.wait_for.assert_called_once_with(state='visible', timeout=10000)
 
     def test_browser_check_waits_for_the_site_to_finish_and_never_solves_captcha(self):
         page = Mock()
