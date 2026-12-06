@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -54,6 +55,54 @@ class BrowserSender:
         self.profile = Path(env.get('BROWSER_PROFILE_DIR','data/browser-profile')).resolve()
         self.channel = env.get('BROWSER_CHANNEL','chrome')
         self.resumes = {key:env.get('RABOTA_RESUME_'+key.upper(),'').strip() for key in DIRECTIONS}
+
+    @staticmethod
+    def _log(msg):
+        print(f'[browser-sender] {msg}', flush=True)
+
+    def _log_failure_details(self, page, exc):
+        err_text = ' '.join(str(exc).split())[:600]
+        print(f'[browser-sender] ERROR stage={getattr(self, "stage", "unknown")!r} '
+              f'exc={type(exc).__name__}: {err_text}', file=sys.stderr, flush=True)
+        if page is None:
+            return
+        try:
+            if page.is_closed():
+                print('[browser-sender] page is closed', file=sys.stderr, flush=True)
+                return
+            url = getattr(page, 'url', None)
+            title = page.title() if callable(getattr(page, 'title', None)) else None
+            if isinstance(url, str) or isinstance(title, str):
+                print(f'[browser-sender] url={url!r} title={title!r}', file=sys.stderr, flush=True)
+            dialogs = page.locator('[role="dialog"], [role="alertdialog"]')
+            if isinstance(dialogs.count(), int) and dialogs.count():
+                texts = [' '.join(d.inner_text().split())[:240] for d in dialogs.all()[:3] if d.is_visible()]
+                if texts:
+                    print(f'[browser-sender] visible dialogs={texts}', file=sys.stderr, flush=True)
+            controls = page.locator('h1, h2, [data-qa]')
+            if isinstance(controls.count(), int):
+                items = []
+                for el in controls.all():
+                    if len(items) >= 20:
+                        break
+                    try:
+                        if not el.is_visible():
+                            continue
+                        qa = el.get_attribute('data-qa')
+                        txt = ' '.join(el.inner_text().split())[:60]
+                        if qa or txt:
+                            items.append(f'{qa or el.evaluate("e=>e.tagName.toLowerCase()")}:{txt}')
+                    except Exception:
+                        continue
+                if items:
+                    print(f'[browser-sender] visible controls={items}', file=sys.stderr, flush=True)
+            body_loc = page.locator('body')
+            body_txt = body_loc.inner_text() if callable(getattr(body_loc, 'inner_text', None)) else ''
+            if isinstance(body_txt, str) and body_txt:
+                snippet = ' '.join(body_txt.split())[:350]
+                print(f'[browser-sender] body snippet={snippet!r}', file=sys.stderr, flush=True)
+        except Exception as diag_exc:
+            print(f'[browser-sender] diagnostics failed: {type(diag_exc).__name__}: {diag_exc}', file=sys.stderr, flush=True)
 
     def validate(self, package):
         metadata = json.loads(package['metadata_json'])
@@ -115,6 +164,7 @@ class BrowserSender:
                                         'кнопку продолжения отклика в другой стране')
         if before_continue is None:
             raise SubmissionBlocked('Обнаружено предупреждение о другой стране. Проверка без отправки остановлена.')
+        self._log('foreign warning visible -> clicking confirm')
         button.click(trial=True)
         before_continue()
         button.click()
@@ -142,26 +192,33 @@ class BrowserSender:
                 raise SubmissionBlocked('Работодатель перенёс вакансию в архив. Отклик недоступен.')
             raise SubmissionBlocked('На странице не найдено активное действие «Откликнуться». Откройте вакансию на rabota.by, чтобы проверить её состояние.')
         self.stage = 'нажатие «Откликнуться»'
+        self._log(f'clicking apply control (candidates={len(visible)}, url={getattr(page, "url", None)!r})')
         visible[0].click()
         self._browser_verification(page)
         form_title = page.get_by_text('Отклик на вакансию',exact=True)
         consent = page.get_by_role('button',name='Разрешить и продолжить',exact=True)
         warning = page.get_by_text(FOREIGN_WARNING)
+        reloc_loc = page.locator('[data-qa="relocation-warning-title"]')
+        if isinstance(reloc_loc.count(), int):
+            warning = reloc_loc.or_(warning)
         dialog = form_title.or_(consent).or_(warning).first
-        for _ in range(3):
+        for attempt in range(3):
             self.stage = 'ожидание окна отклика'
             try:
                 dialog.wait_for(state='visible', timeout=8000)
-            except Exception:
+            except Exception as exc:
+                self._log(f'dialog wait timeout on attempt {attempt + 1}: {type(exc).__name__}: {exc}')
                 if visible[0].is_visible() and visible[0].is_enabled():
+                    self._log('retrying click on apply control')
                     visible[0].click()
                     dialog.wait_for(state='visible', timeout=15000)
                 else:
                     raise
-            if warning.is_visible():
+            if warning.first.is_visible() if isinstance(reloc_loc.count(), int) else warning.is_visible():
                 self._continue_foreign_warning(page,before_warning)
             elif consent.is_visible():
                 self.stage = 'подтверждение согласия на передачу данных'
+                self._log('foreign data consent dialog visible -> checking RABOTA_FOREIGN_CONSENT')
                 text = page.locator('body').inner_text()
                 countries = ('Россия','Казахстан','Кыргызстан','Азербайджан','Грузия')
                 if self.env.get('RABOTA_FOREIGN_CONSENT')!='1' or not all(c in text for c in countries):
@@ -169,6 +226,7 @@ class BrowserSender:
                 consent.click()
                 consent.wait_for(state='hidden',timeout=15000)
             else:
+                self._log('response form title visible')
                 break
         form_title.first.wait_for(state='visible',timeout=15000)
         self.guard(page)
@@ -180,8 +238,10 @@ class BrowserSender:
         trigger = page.locator(RESUME_TRIGGER)
         if not trigger.count():
             trigger = page.get_by_role('button',name=re.compile(r'.+дизайнер.*',re.I))
+        self._log('opening resume picker')
         self._only_visible(trigger,'выбор резюме').click()
         self.stage = 'выбор резюме по ID'
+        self._log(f'selecting resume id={resume_id[:8]}...')
         radio = page.locator(f'input[type="radio"][id="resume_{resume_id}"], input[type="radio"][value="{resume_id}"]')
         radio.first.wait_for(state='attached',timeout=10000)
         radio.first.locator('xpath=ancestor::label[1]').click()
@@ -193,6 +253,7 @@ class BrowserSender:
         )
         field.or_(add_letter).first.wait_for(state='visible',timeout=10000)
         if not field.is_visible() and add_letter.first.is_visible():
+            self._log('clicking add cover letter button')
             add_letter.first.click()
         field.wait_for(state='visible',timeout=10000)
         return field
@@ -220,6 +281,8 @@ class BrowserSender:
         submitted = False
         window_open = False
         self.stage = 'запуск браузера'
+        self._log(f"start send job={package.get('job_id')} rev={package.get('revision')} "
+                  f"vacancy={package['vacancy_id']} resume={resume_id[:8]}...")
         try:
             with self._browser_context() as context:
                 page = None
@@ -227,7 +290,10 @@ class BrowserSender:
                     page = context.pages[0] if context.pages else context.new_page()
                     page.set_default_timeout(15000)
                     self.stage = 'открытие вакансии'
-                    page.goto('https://rabota.by/vacancy/'+str(package['vacancy_id']),wait_until='domcontentloaded')
+                    target_url = 'https://rabota.by/vacancy/' + str(package['vacancy_id'])
+                    self._log(f'goto {target_url}')
+                    page.goto(target_url, wait_until='domcontentloaded')
+                    self._log(f'loaded url={getattr(page, "url", None)!r}')
                     self.guard(page)
                     def before_warning():
                         nonlocal submitted
@@ -250,6 +316,7 @@ class BrowserSender:
                     if package.get('_before_submit'):
                         package['_before_submit']()
                     self.stage = 'нажатие кнопки отправки'
+                    self._log('clicking final submit button')
                     submitted = True  # Any failure after the click may be an actual submission.
                     submit.click()
                     self.stage = 'ожидание подтверждения от rabota.by'
@@ -274,22 +341,30 @@ class BrowserSender:
                         receipt['screenshot'] = str(proof)
                     except Exception:
                         pass  # A missing screenshot does not invalidate a visible success.
+                    self._log(f"confirmed vacancy={package['vacancy_id']} job={package['job_id']} rev={package['revision']}")
                     return receipt
                 except BrowserVerificationRequired:
+                    self._log(f'verification required at stage={self.stage!r}')
                     window_open = self._preserve_verification_page(page)
                     raise
-                except Exception:
+                except Exception as exc:
                     if page is not None and not page.is_closed():
                         try:
                             self._browser_verification(page)
                         except BrowserVerificationRequired:
+                            self._log(f'verification detected in error handler at stage={self.stage!r}')
                             window_open = self._preserve_verification_page(page)
                             raise
+                        self._log_failure_details(page, exc)
                         try:
                             self.profile.parent.mkdir(parents=True, exist_ok=True)
-                            page.screenshot(path=str(self.profile.parent / 'sender-last-error.png'))
+                            err_shot = self.profile.parent / 'sender-last-error.png'
+                            page.screenshot(path=str(err_shot))
+                            print(f'[browser-sender] error screenshot saved: {err_shot}', file=sys.stderr, flush=True)
                         except Exception:
                             pass
+                    else:
+                        self._log_failure_details(page, exc)
                     raise
         except BrowserVerificationRequired:
             raise BrowserVerificationRequired(outcome_unknown=submitted,window_open=window_open) from None

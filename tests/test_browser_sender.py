@@ -352,6 +352,24 @@ class BrowserSenderTests(unittest.TestCase):
             with self.assertRaisesRegex(SubmissionBlocked, 'вопросы работодателя'):
                 self.sender._open_response(page, 'a' * 35)
 
+    def test_failure_logs_detailed_diagnostics_to_console(self):
+        import io
+        manager, page, field, submit = self.context()
+        page.url = 'https://rabota.by/vacancy/140157248'
+        page.title.return_value = 'Вакансия UI/UX'
+        page.is_closed.return_value = False
+        page.locator.return_value.count.return_value = 0
+        with patch('playwright.sync_api.sync_playwright', return_value=manager), \
+             patch.object(self.sender, 'guard'), \
+             patch.object(self.sender, '_open_response', side_effect=TimeoutError('Locator.wait_for: Timeout 8000ms exceeded')), \
+             patch('sys.stdout', new_callable=io.StringIO) as out, \
+             patch('sys.stderr', new_callable=io.StringIO) as err:
+            with self.assertRaisesRegex(SubmissionBlocked, 'открытие формы отклика'):
+                self.sender.send(self.package)
+        self.assertIn('start send job=1 rev=1 vacancy=123', out.getvalue())
+        self.assertIn('Timeout 8000ms exceeded', err.getvalue())
+        self.assertIn('https://rabota.by/vacancy/140157248', err.getvalue())
+
     def test_browser_check_waits_for_the_site_to_finish_and_never_solves_captcha(self):
         page = Mock()
         text = page.locator.return_value.inner_text
