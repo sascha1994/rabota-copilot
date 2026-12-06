@@ -14,6 +14,7 @@ from app.browser_sender import (
     LETTER_INPUT,
     RESPONSE_LINK,
     RESUME_TRIGGER,
+    SCREENING_QUESTIONS,
     SUCCESS_TEXT,
     SeriesBrowserSender,
     SubmissionBlocked,
@@ -256,6 +257,100 @@ class BrowserSenderTests(unittest.TestCase):
                 else:
                     add_btn.first.click.assert_called_once()
                 field.wait_for.assert_called_once_with(state='visible', timeout=10000)
+
+    def test_prefers_primary_response_link_over_toast_button(self):
+        resume_id = 'a' * 35
+        page = Mock()
+        title, warning, consent = Mock(), Mock(), Mock()
+        warning.is_visible.return_value = False
+        consent.is_visible.return_value = False
+        questions = Mock()
+        questions.count.return_value = 0
+
+        primary_link = Mock()
+        primary_link.is_visible.return_value = True
+        primary_link.is_enabled.return_value = True
+        links_loc = Mock()
+        links_loc.filter.return_value.all.return_value = [primary_link]
+
+        toast_button = Mock()
+        toast_button.is_visible.return_value = True
+        toast_button.is_enabled.return_value = True
+        buttons_loc = Mock()
+        buttons_loc.or_.return_value.all.return_value = [toast_button, primary_link]
+
+        trigger = Mock()
+        trigger.is_visible.return_value = True
+        trigger_loc = Mock()
+        trigger_loc.count.return_value = 1
+        trigger_loc.all.return_value = [trigger]
+
+        radio_loc = Mock()
+        field = Mock()
+        field.is_visible.return_value = True
+        add_btn = Mock()
+        add_btn.or_.return_value = add_btn
+
+        body = Mock()
+        body.inner_text.return_value = ''
+
+        def locator_for(selector):
+            if selector == 'body':
+                return body
+            if selector == RESPONSE_LINK:
+                return links_loc
+            if selector == RESUME_TRIGGER:
+                return trigger_loc
+            if f'id="resume_{resume_id}"' in selector:
+                return radio_loc
+            if selector == LETTER_INPUT:
+                return field
+            if selector == ADD_LETTER_BUTTON:
+                return add_btn
+            return Mock()
+
+        page.locator.side_effect = locator_for
+        page.get_by_role.side_effect = lambda role, **kw: buttons_loc if kw.get('name') == 'Откликнуться' else consent
+        page.get_by_text.side_effect = (
+            lambda pattern, **kw: warning if pattern is FOREIGN_WARNING
+            else (questions if pattern is SCREENING_QUESTIONS else title)
+        )
+
+        with patch.object(self.sender, 'guard'):
+            self.sender._open_response(page, resume_id)
+
+        primary_link.click.assert_called_once()
+        toast_button.click.assert_not_called()
+
+    def test_screening_questions_vacancy_blocks_before_submit(self):
+        page = Mock()
+        title, warning, consent = Mock(), Mock(), Mock()
+        warning.is_visible.return_value = False
+        consent.is_visible.return_value = False
+        questions = Mock()
+        questions.count.return_value = 1
+        questions.first.is_visible.return_value = True
+
+        primary_link = Mock()
+        primary_link.is_visible.return_value = True
+        primary_link.is_enabled.return_value = True
+        links_loc = Mock()
+        links_loc.filter.return_value.all.return_value = [primary_link]
+
+        body = Mock()
+        body.inner_text.return_value = ''
+        page.locator.side_effect = lambda selector: (
+            body if selector == 'body' else (links_loc if selector == RESPONSE_LINK else Mock())
+        )
+        page.get_by_role.side_effect = lambda role, **kw: consent
+        page.get_by_text.side_effect = (
+            lambda pattern, **kw: warning if pattern is FOREIGN_WARNING
+            else (questions if pattern is SCREENING_QUESTIONS else title)
+        )
+
+        with patch.object(self.sender, 'guard'):
+            with self.assertRaisesRegex(SubmissionBlocked, 'вопросы работодателя'):
+                self.sender._open_response(page, 'a' * 35)
 
     def test_browser_check_waits_for_the_site_to_finish_and_never_solves_captcha(self):
         page = Mock()

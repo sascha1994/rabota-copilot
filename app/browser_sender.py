@@ -18,10 +18,11 @@ SUCCESS_TEXT = re.compile(r'Вы\s+откликнулись|Отклик\s+от�
 FOREIGN_WARNING = re.compile(r'^Вы\s+откликаетесь\s+на\s+вакансию\s+в\s+другой\s+стране$')
 FOREIGN_CONTINUE = re.compile(r'^Вс[её]\s+равно\s+откликнуться$')
 RESPONSE_LINK = '[data-qa="vacancy-response-link-top"]'
-RESUME_TRIGGER = '[data-qa="bottom-sheet-content"] [role="button"]:has([data-qa="resume-title"])'
-ADD_LETTER_BUTTON = '[data-qa="add-cover-letter"]'
+RESUME_TRIGGER = '[role="button"]:has([data-qa="resume-title"])'
+ADD_LETTER_BUTTON = '[data-qa="add-cover-letter"], [data-qa="vacancy-response-letter-toggle"]'
 LETTER_INPUT = '[data-qa="vacancy-response-popup-form-letter-input"]'
 SUBMIT_BUTTON = '[data-qa="vacancy-response-submit-popup"]'
+SCREENING_QUESTIONS = re.compile(r'необходимо ответить на несколько вопросов работодателя', re.I)
 AUTO_CHECK = re.compile(r'проверка (?:вашего )?браузера|проверяем (?:ваш )?браузер|checking your browser|just a moment|провер(?:ка|яем) безопасность|проверка безопасности', re.I)
 MANUAL_CHECK = re.compile(
     r'\bcaptcha\b|подтвердите,? что вы (?:не робот|человек)|'
@@ -100,38 +101,67 @@ class BrowserSender:
 
     def _continue_foreign_warning(self, page, before_continue):
         self.guard(page)
-        title = page.get_by_text(FOREIGN_WARNING)
-        self._only_visible(title,'предупреждение о другой стране')
-        button = self._only_visible(page.get_by_role('button',name=FOREIGN_CONTINUE),
-                                    'кнопку продолжения отклика в другой стране')
+        title_loc = page.locator('[data-qa="relocation-warning-title"]')
+        if isinstance(title_loc.count(), int) and title_loc.count() == 1:
+            title = self._only_visible(title_loc, 'предупреждение о другой стране')
+        else:
+            title = page.get_by_text(FOREIGN_WARNING)
+            self._only_visible(title, 'предупреждение о другой стране')
+        confirm_loc = page.locator('[data-qa="relocation-warning-confirm"]')
+        if isinstance(confirm_loc.count(), int) and confirm_loc.count() == 1:
+            button = self._only_visible(confirm_loc, 'кнопку продолжения отклика в другой стране')
+        else:
+            button = self._only_visible(page.get_by_role('button', name=FOREIGN_CONTINUE),
+                                        'кнопку продолжения отклика в другой стране')
         if before_continue is None:
             raise SubmissionBlocked('Обнаружено предупреждение о другой стране. Проверка без отправки остановлена.')
         button.click(trial=True)
         before_continue()
         button.click()
-        title.wait_for(state='hidden',timeout=15000)
+        title.wait_for(state='hidden', timeout=15000)
 
     def _open_response(self, page, resume_id, before_warning=None):
+        try:
+            page.wait_for_load_state('load', timeout=10000)
+        except Exception:
+            pass
         buttons = page.get_by_role('button',name='Откликнуться',exact=True)
         links = page.locator(RESPONSE_LINK).filter(has_text=re.compile(r'^\s*Откликнуться\s*$'))
-        visible = [control for control in buttons.or_(links).all()
-                   if control.is_visible() and control.is_enabled()]
+        link_controls = links.all()
+        if isinstance(link_controls, list):
+            visible = [control for control in link_controls if control.is_visible() and control.is_enabled()]
+        else:
+            visible = []
+        if not visible:
+            visible = [control for control in buttons.or_(links).all()
+                       if control.is_visible() and control.is_enabled()]
         if not visible:
             if page.get_by_text(SUCCESS_TEXT).filter(visible=True).count():
                 raise SubmissionBlocked('На rabota.by уже есть отклик на эту вакансию.')
             if page.get_by_text(re.compile(r'^Вакансия в архиве$')).filter(visible=True).count():
                 raise SubmissionBlocked('Работодатель перенёс вакансию в архив. Отклик недоступен.')
             raise SubmissionBlocked('На странице не найдено активное действие «Откликнуться». Откройте вакансию на rabota.by, чтобы проверить её состояние.')
+        self.stage = 'нажатие «Откликнуться»'
         visible[0].click()
         self._browser_verification(page)
         form_title = page.get_by_text('Отклик на вакансию',exact=True)
         consent = page.get_by_role('button',name='Разрешить и продолжить',exact=True)
         warning = page.get_by_text(FOREIGN_WARNING)
+        dialog = form_title.or_(consent).or_(warning).first
         for _ in range(3):
-            form_title.or_(consent).or_(warning).first.wait_for(state='visible',timeout=15000)
+            self.stage = 'ожидание окна отклика'
+            try:
+                dialog.wait_for(state='visible', timeout=8000)
+            except Exception:
+                if visible[0].is_visible() and visible[0].is_enabled():
+                    visible[0].click()
+                    dialog.wait_for(state='visible', timeout=15000)
+                else:
+                    raise
             if warning.is_visible():
                 self._continue_foreign_warning(page,before_warning)
             elif consent.is_visible():
+                self.stage = 'подтверждение согласия на передачу данных'
                 text = page.locator('body').inner_text()
                 countries = ('Россия','Казахстан','Кыргызстан','Азербайджан','Грузия')
                 if self.env.get('RABOTA_FOREIGN_CONSENT')!='1' or not all(c in text for c in countries):
@@ -142,6 +172,9 @@ class BrowserSender:
                 break
         form_title.first.wait_for(state='visible',timeout=15000)
         self.guard(page)
+        questions_notice = page.get_by_text(SCREENING_QUESTIONS)
+        if isinstance(questions_notice.count(), int) and questions_notice.count() and questions_notice.first.is_visible():
+            raise SubmissionBlocked('Вакансия требует ответы на вопросы работодателя. Откликнитесь вручную на rabota.by.')
         # Select the exact resume by its site ID (Magritte bottom-sheet uses id="resume_<hash>"; legacy used value="<hash>").
         self.stage = 'открытие списка резюме'
         trigger = page.locator(RESUME_TRIGGER)
@@ -252,6 +285,11 @@ class BrowserSender:
                         except BrowserVerificationRequired:
                             window_open = self._preserve_verification_page(page)
                             raise
+                        try:
+                            self.profile.parent.mkdir(parents=True, exist_ok=True)
+                            page.screenshot(path=str(self.profile.parent / 'sender-last-error.png'))
+                        except Exception:
+                            pass
                     raise
         except BrowserVerificationRequired:
             raise BrowserVerificationRequired(outcome_unknown=submitted,window_open=window_open) from None
