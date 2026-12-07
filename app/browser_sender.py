@@ -133,6 +133,9 @@ class BrowserSender:
         self._check_origin(page)
         self._browser_verification(page)
         self._check_origin(page)
+        login_btn = page.locator('[data-qa~="login"]')
+        if isinstance(login_btn.count(), int) and login_btn.count() and login_btn.first.is_visible():
+            raise SubmissionBlocked('Сессия rabota.by не авторизована (видна кнопка «Войти»). Выполните вход через browser-login / VNC.')
         if page.get_by_role('button',name='Разрешить и продолжить',exact=True).is_visible():
             raise SubmissionBlocked('Сайт требует отдельное согласие. Выполните действие вручную через browser-login.')
 

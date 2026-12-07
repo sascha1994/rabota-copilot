@@ -122,6 +122,18 @@ class BrowserSenderTests(unittest.TestCase):
         with self.assertRaises(SubmissionBlocked):
             self.sender.guard(page)
 
+    def test_guard_rejects_logged_out_page_with_login_button(self):
+        page = Mock(url='https://rabota.by/vacancy/140128730')
+        body = Mock()
+        body.inner_text.return_value = ''
+        login_btn = Mock()
+        login_btn.count.return_value = 1
+        login_btn.first.is_visible.return_value = True
+        page.locator.side_effect = lambda selector: login_btn if selector == '[data-qa~="login"]' else body
+        page.get_by_role.return_value.is_visible.return_value = False
+        with self.assertRaisesRegex(SubmissionBlocked, 'не авторизована'):
+            self.sender.guard(page)
+
     def test_site_confirmation_handles_nonbreaking_spaces(self):
         for text in ('Вы\u00a0откликнулись', 'Вы\u202fоткликнулись', 'Резюме доставлено', 'Отклик отправлен'):
             self.assertIsNotNone(SUCCESS_TEXT.search(text))
