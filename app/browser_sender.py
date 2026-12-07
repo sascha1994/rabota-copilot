@@ -54,6 +54,7 @@ class BrowserSender:
         self.env = dict(env)
         self.profile = Path(env.get('BROWSER_PROFILE_DIR','data/browser-profile')).resolve()
         self.channel = env.get('BROWSER_CHANNEL','chrome')
+        self.cdp_url = env.get('BROWSER_CDP_URL','').strip()
         self.resumes = {key:env.get('RABOTA_RESUME_'+key.upper(),'').strip() for key in DIRECTIONS}
 
     @staticmethod
@@ -111,6 +112,11 @@ class BrowserSender:
             raise SubmissionBlocked('Для выбранного направления не настроен ID опубликованного резюме.')
         if not re.fullmatch(r'[0-9]{1,15}',str(package['vacancy_id'])):
             raise SubmissionBlocked('Некорректный ID вакансии.')
+        if self.cdp_url:
+            parsed = urlsplit(self.cdp_url)
+            if parsed.scheme not in ('http','https') or not parsed.hostname:
+                raise SubmissionBlocked('Некорректный BROWSER_CDP_URL.')
+            return resume_id
         if self.channel not in ('chrome','msedge','chromium'):
             raise SubmissionBlocked('Неизвестный BROWSER_CHANNEL.')
         if not self.profile.is_dir():
@@ -263,6 +269,12 @@ class BrowserSender:
 
     def _launch_browser(self, stack):
         from playwright.sync_api import sync_playwright
+        if self.cdp_url:
+            playwright = stack.enter_context(sync_playwright())
+            self._log(f'connecting over CDP to {self.cdp_url}')
+            browser = playwright.chromium.connect_over_cdp(self.cdp_url)
+            stack.callback(browser.close)
+            return browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=False)
         stack.enter_context(ProcessLock(self.profile/'session'))
         playwright = stack.enter_context(sync_playwright())
         context = playwright.chromium.launch_persistent_context(
@@ -270,6 +282,19 @@ class BrowserSender:
             headless=False, accept_downloads=False, chromium_sandbox=True)
         stack.callback(context.close)
         return context
+
+    def _open_page(self, context):
+        if self.cdp_url:
+            return context.new_page()
+        return context.pages[0] if context.pages else context.new_page()
+
+    def _close_cdp_page(self, page):
+        if self.cdp_url and page is not None:
+            try:
+                if not page.is_closed():
+                    page.close()
+            except Exception:
+                pass
 
     @contextmanager
     def _browser_context(self):
@@ -289,8 +314,9 @@ class BrowserSender:
         try:
             with self._browser_context() as context:
                 page = None
+                preserve_tab = False
                 try:
-                    page = context.pages[0] if context.pages else context.new_page()
+                    page = self._open_page(context)
                     page.set_default_timeout(15000)
                     self.stage = 'открытие вакансии'
                     target_url = 'https://rabota.by/vacancy/' + str(package['vacancy_id'])
@@ -348,6 +374,7 @@ class BrowserSender:
                     return receipt
                 except BrowserVerificationRequired:
                     self._log(f'verification required at stage={self.stage!r}')
+                    preserve_tab = True
                     window_open = self._preserve_verification_page(page)
                     raise
                 except Exception as exc:
@@ -356,6 +383,7 @@ class BrowserSender:
                             self._browser_verification(page)
                         except BrowserVerificationRequired:
                             self._log(f'verification detected in error handler at stage={self.stage!r}')
+                            preserve_tab = True
                             window_open = self._preserve_verification_page(page)
                             raise
                         self._log_failure_details(page, exc)
@@ -369,6 +397,9 @@ class BrowserSender:
                     else:
                         self._log_failure_details(page, exc)
                     raise
+                finally:
+                    if not preserve_tab:
+                        self._close_cdp_page(page)
         except BrowserVerificationRequired:
             raise BrowserVerificationRequired(outcome_unknown=submitted,window_open=window_open) from None
         except Exception as exc:
@@ -383,13 +414,10 @@ class BrowserSender:
     def check(self, package, *, status_only=False):
         """Verify the existing resume selection and response controls without submitting."""
         resume_id = self.validate(package)
-        from playwright.sync_api import sync_playwright
-        with ProcessLock(self.profile/'session'), sync_playwright() as playwright:
-            context = playwright.chromium.launch_persistent_context(str(self.profile),
-                channel=self.channel if self.channel!='chromium' else None,headless=False,
-                accept_downloads=False,chromium_sandbox=True)
+        with self._browser_context() as context:
+            page = None
             try:
-                page = context.pages[0] if context.pages else context.new_page()
+                page = self._open_page(context)
                 self.stage = 'открытие вакансии'
                 page.set_default_timeout(15000)
                 page.goto('https://rabota.by/vacancy/'+str(package['vacancy_id']),wait_until='domcontentloaded')
@@ -425,7 +453,7 @@ class BrowserSender:
                     raise
                 raise SubmissionBlocked('Проверка формы остановлена: '+getattr(self,'stage','unknown')+'. Локальный снимок: data/sender-check.png. Отклик не отправлялся.') from None
             finally:
-                context.close()
+                self._close_cdp_page(page)
 
 
 class SeriesBrowserSender(BrowserSender):
@@ -456,8 +484,10 @@ class SeriesBrowserSender(BrowserSender):
 
     def _close_browser(self):
         stack, self._stack = self._stack, None
+        page = self._verification_page
         self._context = None
         self._verification_page = None
+        self._close_cdp_page(page)
         if stack:
             stack.close()
 
@@ -502,6 +532,7 @@ class SeriesBrowserSender(BrowserSender):
         except BrowserVerificationRequired:
             raise BrowserVerificationRequired(window_open=True) from None
         self._verification_page = None
+        self._close_cdp_page(page)
 
     async def resume_in_series(self, idle_minutes):
         await self._run(self._check_manual_verification,idle_minutes)

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import call, Mock, MagicMock, patch
@@ -399,6 +400,71 @@ class BrowserSenderTests(unittest.TestCase):
                 with self.assertRaises(BrowserVerificationRequired):
                     self.sender._browser_verification(page)
                 wait.assert_not_called()
+
+    def test_cdp_url_validate_allows_missing_local_profile_and_rejects_bad_url(self):
+        missing_profile = str(Path(self.temp.name) / 'no-local-profile')
+        sender = BrowserSender({
+            'BROWSER_PROFILE_DIR': missing_profile,
+            'BROWSER_CDP_URL': 'http://shared-browser:9222',
+            'RABOTA_RESUME_GRAPHIC': 'a' * 35,
+        })
+        self.assertEqual(sender.validate(self.package), 'a' * 35)
+        for bad_url in ('ftp://shared-browser:9222', 'shared-browser:9222', 'http://'):
+            bad_sender = BrowserSender({
+                'BROWSER_PROFILE_DIR': missing_profile,
+                'BROWSER_CDP_URL': bad_url,
+                'RABOTA_RESUME_GRAPHIC': 'a' * 35,
+            })
+            with self.subTest(bad_url=bad_url), self.assertRaisesRegex(SubmissionBlocked, 'BROWSER_CDP_URL'):
+                bad_sender.validate(self.package)
+
+    def test_cdp_mode_connects_over_cdp_opens_and_closes_own_tab(self):
+        _, tab, field, submit = self.context()
+        tab.is_closed.return_value = False
+        existing_page = Mock()
+        context = Mock(pages=[existing_page])
+        context.new_page.return_value = tab
+        browser = Mock(contexts=[context])
+        manager = MagicMock()
+        manager.__enter__.return_value.chromium.connect_over_cdp.return_value = browser
+        sender = BrowserSender({
+            'BROWSER_PROFILE_DIR': str(Path(self.temp.name) / 'no-local-profile'),
+            'BROWSER_CDP_URL': 'http://shared-browser:9222',
+            'RABOTA_RESUME_GRAPHIC': 'a' * 35,
+        })
+        with patch('playwright.sync_api.sync_playwright', return_value=manager), \
+             patch.object(sender, 'guard'), \
+             patch.object(sender, '_open_response', return_value=field):
+            receipt = sender.send(self.package)
+        self.assertEqual(receipt['vacancy_id'], '123')
+        manager.__enter__.return_value.chromium.connect_over_cdp.assert_called_once_with('http://shared-browser:9222')
+        manager.__enter__.return_value.chromium.launch_persistent_context.assert_not_called()
+        context.new_page.assert_called_once_with()
+        existing_page.goto.assert_not_called()
+        tab.close.assert_called_once_with()
+        context.close.assert_not_called()
+        browser.close.assert_called_once_with()
+        self.assertEqual(submit.click.call_args_list, [call(trial=True), call()])
+
+    def test_cdp_mode_preserves_tab_on_browser_verification(self):
+        _, tab, _, _ = self.context()
+        tab.is_closed.return_value = False
+        context = Mock(pages=[Mock()])
+        context.new_page.return_value = tab
+        browser = Mock(contexts=[context])
+        manager = MagicMock()
+        manager.__enter__.return_value.chromium.connect_over_cdp.return_value = browser
+        sender = BrowserSender({
+            'BROWSER_PROFILE_DIR': str(Path(self.temp.name) / 'no-local-profile'),
+            'BROWSER_CDP_URL': 'http://shared-browser:9222',
+            'RABOTA_RESUME_GRAPHIC': 'a' * 35,
+        })
+        with patch('playwright.sync_api.sync_playwright', return_value=manager), \
+             patch.object(sender, 'guard', side_effect=BrowserVerificationRequired):
+            with self.assertRaises(BrowserVerificationRequired):
+                sender.send(self.package)
+        tab.close.assert_not_called()
+        browser.close.assert_called_once_with()
 
 
 class BrowserSeriesTests(unittest.IsolatedAsyncioTestCase):

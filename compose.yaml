@@ -33,4 +33,11 @@ services:
     security_opt:
       - no-new-privileges:true
       - seccomp=./deploy/chromium-seccomp.json
+    networks:
+      - default
+      - browser_net
     stop_grace_period: 120s
+
+networks:
+  browser_net:
+    external: true
