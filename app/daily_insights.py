@@ -24,6 +24,8 @@ SKILLS = {
     "Подготовка к печати": r"допечат|предпечат|подготовк\w*\s+к\s+печати",
     "Midjourney": r"\bmidjourney\b",
     "Stable Diffusion": r"\bstable\s+diffusion\b",
+    "Nano Banana": r"\bnano\s*banana\b",
+    "ChatGPT Image": r"\bchatgpt\s*image\b|\bgpt[-\s]?image\b",
     "UX-исследования": r"ux[ -]исслед|пользовательск\w*\s+исслед",
     "HTML/CSS": r"\bhtml\b|\bcss\b",
     "Tilda": r"\btilda\b|тильд",
