@@ -156,6 +156,85 @@ class DescriptionParser(HTMLParser):
         if self.depth: self.parts.append(data)
 
 
+def _extract_vacancy_item(vid, html, fallback_title):
+    from .web_search import StateParser
+
+    item = {
+        'id': vid,
+        'name': fallback_title,
+        'alternate_url': 'https://rabota.by/vacancy/' + vid,
+        'source': 'rabota.by/manual',
+    }
+    state_parser = StateParser()
+    state_parser.feed(html)
+    if not state_parser.parts:
+        return item
+    try:
+        state = json.loads(''.join(state_parser.parts))
+    except (ValueError, TypeError):
+        return item
+    if not isinstance(state, dict):
+        return item
+
+    vacancy = ((state.get('vacancyView') or {}).get('vacancyFull') or {}).get('vacancy')
+    if isinstance(vacancy, dict):
+        if isinstance(vacancy.get('name'), str) and vacancy['name'].strip():
+            item['name'] = vacancy['name'].strip()
+        company = vacancy.get('company')
+        if isinstance(company, dict):
+            emp_name = company.get('visibleName') or company.get('name')
+            if isinstance(emp_name, str) and emp_name.strip():
+                item['employer'] = {
+                    'id': str(company['id']) if company.get('id') is not None else None,
+                    'name': emp_name.strip(),
+                }
+        area = vacancy.get('area')
+        if isinstance(area, dict) and isinstance(area.get('name'), str) and area['name'].strip():
+            item['area'] = {
+                'id': str(area.get('id', '')),
+                'name': area['name'].strip(),
+            }
+        comp = vacancy.get('compensation')
+        if isinstance(comp, dict) and (comp.get('from') is not None or comp.get('to') is not None):
+            item['salary'] = {
+                'from': comp.get('from'),
+                'to': comp.get('to'),
+                'currency': comp.get('currencyCode'),
+                'gross': comp.get('gross'),
+            }
+        pub = vacancy.get('publicationTime')
+        published_at = (
+            vacancy.get('publicationTimeIso')
+            or vacancy.get('lastChangeTimeIso')
+            or (pub.get('$') if isinstance(pub, dict) else None)
+        )
+        if isinstance(published_at, str) and published_at.strip():
+            item['published_at'] = published_at.strip()
+        return item
+
+    ld_raw = state.get('applicationLdJSON')
+    if isinstance(ld_raw, str):
+        try:
+            ld_raw = json.loads(ld_raw)
+        except ValueError:
+            ld_raw = None
+    if isinstance(ld_raw, dict):
+        if isinstance(ld_raw.get('title'), str) and ld_raw['title'].strip():
+            item['name'] = ld_raw['title'].strip()
+        org = ld_raw.get('hiringOrganization')
+        if isinstance(org, dict) and isinstance(org.get('name'), str) and org['name'].strip():
+            item['employer'] = {'id': None, 'name': org['name'].strip()}
+        loc = ld_raw.get('jobLocation')
+        if isinstance(loc, dict):
+            addr = loc.get('address')
+            city = addr.get('addressLocality') if isinstance(addr, dict) else None
+            if isinstance(city, str) and city.strip():
+                item['area'] = {'id': '', 'name': city.strip()}
+        if isinstance(ld_raw.get('datePosted'), str) and ld_raw['datePosted'].strip():
+            item['published_at'] = ld_raw['datePosted'].strip()
+    return item
+
+
 def load_vacancy_page(vid, opener=urlopen):
     if not re.fullmatch(r'[0-9]{1,15}',vid):
         raise AssessmentError('Некорректный ID вакансии.')
@@ -164,13 +243,15 @@ def load_vacancy_page(vid, opener=urlopen):
         with opener(request,timeout=20) as response:
             data=response.read(8*1024*1024+1)
         if len(data)>8*1024*1024: raise AssessmentError('Описание слишком велико.')
-        parser=DescriptionParser(); parser.feed(data.decode('utf-8'))
+        html = data.decode('utf-8')
+        parser=DescriptionParser(); parser.feed(html)
         text='\n'.join(line.strip() for line in ''.join(parser.parts).splitlines() if line.strip())
         if len(text)<40:
             raise AssessmentError('Полное описание недоступно: вакансия закрыта, изменилась страница или требуется проверка доступа.')
         if len(text)>24000:
             raise AssessmentError('Описание длиннее 24000 символов; автоматическая оценка остановлена.')
-        return parser.title or f'Вакансия №{vid}', text
+        item = _extract_vacancy_item(vid, html, parser.title or f'Вакансия №{vid}')
+        return item['name'], text, item
     except (HTTPError,URLError,TimeoutError,OSError,UnicodeError):
         raise AssessmentError('Не удалось получить описание rabota.by. Повторите позднее.') from None
 

@@ -188,6 +188,37 @@ def is_owner(message, admin_id):
     )
 
 
+_CANDIDATE_URL_RE = re.compile(
+    r'(?:https?://[^\s<>]+|(?<![\w.-])(?:[a-z0-9-]+\.)*(?:rabota\.by|hh\.ru)(?:\.[a-z0-9-]+)*/[^\s<>]*)',
+    re.IGNORECASE,
+)
+_VACANCY_PATH_RE = re.compile(r'^/vacancy/([0-9]{1,15})/?$')
+
+
+def extract_vacancy_link(text, entities=None):
+    """Extract a single rabota.by / hh.ru vacancy ID from text or Telegram URL entities."""
+    candidates = [match.group(0).rstrip('.,);"\'>') for match in _CANDIDATE_URL_RE.finditer(text or '')]
+    for entity in entities or ():
+        url = getattr(entity, 'url', None)
+        if isinstance(url, str) and url.strip():
+            candidates.append(url.strip())
+    vids = []
+    for raw in candidates:
+        normalized = raw if re.match(r'^https?://', raw, re.IGNORECASE) else 'https://' + raw
+        parsed = urlparse(normalized)
+        host = (parsed.hostname or '').lower().rstrip('.')
+        if host != 'rabota.by' and not host.endswith('.rabota.by') and host != 'hh.ru' and not host.endswith('.hh.ru'):
+            continue
+        match = _VACANCY_PATH_RE.fullmatch(parsed.path or '')
+        if not match:
+            continue
+        if match[1] not in vids:
+            vids.append(match[1])
+    if len(vids) == 1:
+        return vids[0], True
+    return None, bool(candidates)
+
+
 def vacancy_card(item):
     title = esc(item.get("name") or "Вакансия", 260)
     employer = esc((item.get("employer") or {}).get("name") or "—", 180)
@@ -257,8 +288,14 @@ class SearchService:
             if saved:
                 item = json.loads(saved['raw_json'])
             else:
-                title, _ = load_vacancy_page(vid)
-                item = {'id': vid, 'name': title, 'alternate_url': 'https://rabota.by/vacancy/' + vid}
+                loaded = load_vacancy_page(vid)
+                if len(loaded) >= 3 and isinstance(loaded[2], dict):
+                    item = dict(loaded[2])
+                    item.setdefault('id', vid)
+                    item.setdefault('name', loaded[0])
+                    item.setdefault('alternate_url', 'https://rabota.by/vacancy/' + vid)
+                else:
+                    item = {'id': vid, 'name': loaded[0], 'alternate_url': 'https://rabota.by/vacancy/' + vid}
             key = search_key(SearchConfig.load(self.config_path))
             _, digest = snapshot(self.db_path)
             with store.db:
@@ -972,34 +1009,34 @@ class BotController:
                 await render(message, HELP, reply_markup=KEYBOARD)
             elif command == "/search":
                 await self.start_search(message)
-            elif raw_text.strip().lower().startswith(("http://", "https://", "rabota.by/", "www.rabota.by/", "hh.ru/", "www.hh.ru/")):
-                match = re.fullmatch(r'(?:https?://)?(?:www\.)?(?:rabota\.by|hh\.ru)/vacancy/([0-9]{1,15})/?(?:[?#]\S*)?',
-                                     raw_text.strip(), re.IGNORECASE)
-                if not match:
-                    await render(message, "Пришлите одну ссылку вида https://hh.ru/vacancy/123456 или https://rabota.by/vacancy/123456.")
-                    return
-                try:
-                    ident, added = await asyncio.to_thread(self.service.add_link, match[1])
-                except AssessmentError as exc:
-                    await render(message, esc(str(exc)))
-                    return
-                if ident is None:
-                    await render(message, "Вакансия ранее пропущена или отмечена как отклик вручную.")
-                    return
-                status = "Добавлено в очередь" if added else "Уже в очереди"
-                await render(message, f"{status} · задание #{ident}",
-                             reply_markup=inline_kb([[("Открыть карточку", f"flow:view:{ident}")]]))
-            elif command == "/clear":
-                self.pending_field = None
-                await self.ask_clear(message)
-            elif command == "/settings":
-                self.profile.pending = None
-                self.pending_field = None
-                await self.show_filters(message)
-            elif command == "/status":
-                await self.show_dashboard(message)
             else:
-                await message.answer("Выберите раздел на нижней панели или отправьте /help.", reply_markup=KEYBOARD)
+                vid, has_url = extract_vacancy_link(raw_text, getattr(message, "entities", None))
+                if has_url:
+                    if not vid:
+                        await render(message, "Пришлите одну ссылку вида https://hh.ru/vacancy/123456 или https://rabota.by/vacancy/123456.")
+                        return
+                    try:
+                        ident, added = await asyncio.to_thread(self.service.add_link, vid)
+                    except AssessmentError as exc:
+                        await render(message, esc(str(exc)))
+                        return
+                    if ident is None:
+                        await render(message, "Вакансия ранее пропущена или отмечена как отклик вручную.")
+                        return
+                    status = "Добавлено в очередь" if added else "Уже в очереди"
+                    await render(message, f"{status} · задание #{ident}",
+                                 reply_markup=inline_kb([[("Открыть карточку", f"flow:view:{ident}")]]))
+                elif command == "/clear":
+                    self.pending_field = None
+                    await self.ask_clear(message)
+                elif command == "/settings":
+                    self.profile.pending = None
+                    self.pending_field = None
+                    await self.show_filters(message)
+                elif command == "/status":
+                    await self.show_dashboard(message)
+                else:
+                    await message.answer("Выберите раздел на нижней панели или отправьте /help.", reply_markup=KEYBOARD)
         except Exception as exc:
             hint = (
                 "Проверьте файл фильтров и настройки источника в .env."

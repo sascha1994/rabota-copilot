@@ -1,3 +1,4 @@
+import html
 import io
 import json
 import tempfile
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 from urllib.error import HTTPError
 
-from app.assessment import AssessmentService,AssessmentError,LocalQuotaExceeded,Evaluation,load_description,professional_facts,openai_http_error
+from app.assessment import AssessmentService,AssessmentError,LocalQuotaExceeded,Evaluation,load_description,load_vacancy_page,professional_facts,openai_http_error
 from app.candidate_profile import ProfileStore
 from app.storage import Storage
 from test_search import vacancy
@@ -142,3 +143,32 @@ class DescriptionTests(unittest.TestCase):
         self.assertIn('Figma',text);self.assertNotIn('Другой текст',text)
         with self.assertRaises(AssessmentError):
             load_description('123',opener=lambda *a,**k:io.BytesIO(b'<html>captcha</html>'))
+
+    def test_load_vacancy_page_extracts_full_card_fields_from_initial_state(self):
+        state = {
+            'vacancyView': {
+                'vacancyFull': {
+                    'vacancy': {
+                        'vacancyId': 140095312,
+                        'name': 'UX/UI-дизайнер',
+                        'company': {'id': 42, 'name': 'Онлайн Маршрутки', 'visibleName': 'Онлайн Маршрутки'},
+                        'area': {'id': 1002, 'name': 'Минск'},
+                        'compensation': {'from': 3000, 'to': 4500, 'currencyCode': 'BYR', 'gross': False},
+                        'publicationTimeIso': '2026-12-11T10:15:00+03:00',
+                    }
+                }
+            }
+        }
+        page_html = (
+            '<meta property="og:title" content="Вакансия UX/UI-дизайнер в Минске, работа в компании Онлайн Маршрутки">'
+            f'<template id="HH-Lux-InitialState">{html.escape(json.dumps(state, ensure_ascii=False))}</template>'
+            '<div data-qa="vacancy-description"><p>Подробное описание требований и задач по продуктовому дизайну.</p></div>'
+        )
+        title, text, item = load_vacancy_page('140095312', opener=lambda *a, **k: io.BytesIO(page_html.encode()))
+        self.assertEqual(title, 'UX/UI-дизайнер')
+        self.assertIn('продуктовому дизайну', text)
+        self.assertEqual(item['employer'], {'id': '42', 'name': 'Онлайн Маршрутки'})
+        self.assertEqual(item['area'], {'id': '1002', 'name': 'Минск'})
+        self.assertEqual(item['salary'], {'from': 3000, 'to': 4500, 'currency': 'BYR', 'gross': False})
+        self.assertEqual(item['published_at'], '2026-12-11T10:15:00+03:00')
+        self.assertEqual(item['alternate_url'], 'https://rabota.by/vacancy/140095312')

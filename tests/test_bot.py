@@ -1,11 +1,12 @@
 import asyncio
+import json
 import tempfile
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from app.tg_bot import BotController, SearchService, admin_id_from_env, vacancy_card
+from app.tg_bot import BotController, SearchService, admin_id_from_env, extract_vacancy_link, vacancy_card
 from app.automation import AutomationStore
 from app.config import SearchConfig
 from app.hh_client import ApiError
@@ -160,8 +161,67 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await controller.handle(msg)
         controller.automation.queue.assert_awaited_once_with(msg)
 
+    async def test_manual_links_with_query_subdomains_and_full_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            SearchConfig().save(path / 'search.json')
+            service = SearchService(path / 'search.json', path / 'jobs.sqlite3', '')
+            bot = BotController(service, 42)
+
+            def fake_page(vid):
+                return (
+                    'Дизайнер на маркетплейсы',
+                    'Описание вакансии',
+                    {
+                        'id': vid,
+                        'name': 'Дизайнер на маркетплейсы',
+                        'employer': {'id': '11', 'name': 'Асил Групп Рус'},
+                        'area': {'id': '1', 'name': 'Москва'},
+                        'salary': {'from': 90000, 'to': 140000, 'currency': 'RUR', 'gross': False},
+                        'published_at': '2026-12-11T18:06:34.951+03:00',
+                        'alternate_url': f'https://rabota.by/vacancy/{vid}',
+                    },
+                )
+
+            urls = [
+                'https://rabota.by/vacancy/140095312?from=applicant_recommended&hhtmFrom=main',
+                'https://hh.ru/vacancy/140410509?query=%D0%B4%D0%B8%D0%B7%D0%B0%D0%B9%D0%BD%D0%B5%D1%80&hhtmFrom=vacancy_search_list',
+                'Посмотрите вакансию https://spb.hh.ru/vacancy/140410510?hhtmFrom=main!',
+            ]
+            with patch('app.tg_bot.load_vacancy_page', side_effect=fake_page):
+                for url in urls:
+                    msg = message(url)
+                    await bot.handle(msg)
+                    self.assertIn('Добавлено в очередь', msg.answer.call_args.args[0])
+
+            store = AutomationStore(service.db_path)
+            try:
+                jobs = {j['vacancy_id']: json.loads(j['raw_json']) for j in store.jobs()}
+                self.assertEqual(set(jobs), {'140095312', '140410509', '140410510'})
+                card = vacancy_card(jobs['140410509'])
+                self.assertIn('Асил Групп Рус', card)
+                self.assertIn('Москва', card)
+                self.assertIn('90 000', card)
+                self.assertIn('11 дек, 18:06', card)
+            finally:
+                store.close()
+
 
 class BotFormatTests(unittest.TestCase):
+    def test_extract_vacancy_link_variants_and_rejections(self):
+        self.assertEqual(
+            extract_vacancy_link('https://rabota.by/vacancy/140095312?from=applicant_recommended&hhtmFrom=main'),
+            ('140095312', True),
+        )
+        self.assertEqual(
+            extract_vacancy_link('https://hh.ru/vacancy/140410509?query=%D0%B4%D0%B8%D0%B7%D0%B0%D0%B9%D0%BD%D0%B5%D1%80&hhtmFrom=vacancy_search_list'),
+            ('140410509', True),
+        )
+        self.assertEqual(extract_vacancy_link('https://minsk.rabota.by/vacancy/123?from=share'), ('123', True))
+        self.assertEqual(extract_vacancy_link('https://rabota.by.example.org/vacancy/123'), (None, True))
+        self.assertEqual(extract_vacancy_link('rabota.by.example.org/vacancy/123'), (None, True))
+        self.assertEqual(extract_vacancy_link('https://rabota.by/vacancy/1 https://hh.ru/vacancy/2'), (None, True))
+        self.assertEqual(extract_vacancy_link('просто текст'), (None, False))
     def test_admin_validation(self):
         self.assertIsNone(admin_id_from_env({}))
         self.assertEqual(admin_id_from_env({'ADMIN_ID': '42'}), 42)
